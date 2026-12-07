@@ -1,0 +1,193 @@
+# The test network's clock. Every 30 minutes it wakes each test registry, witnesses its log, hands it new
+# Bitcoin headers, anchors its log to Bitcoin once an hour, and publishes a mirror of each to Pages.
+#
+# Everything here is for tests. The registries, the witness and the mirrors are all the project's own. No
+# client reads them unless it is told to. What runs for real is at https://grantstamp.io/status.html
+#
+# Setup, once:
+#   grantstamp witness keygen github.com/grantstamp/grantstamp-testnet/witness --out witness.key
+#   put the contents of witness.key in the secret GRANTSTAMP_WITNESS_KEY, then delete the file
+#   create a state branch for each registry, holding state.json with "{}" in it:
+#     witness-state-test-a and witness-state-test-b
+#   add "witness testnet <the printed key>" and "quorum testnet" to GRANTSTAMP_WITNESS_POLICY on each registry
+#   Settings > Pages > Source: GitHub Actions
+name: tick
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tick
+  cancel-in-progress: false
+jobs:
+  witness:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # the witness state and the anchors are kept on branches of this repository
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [test-a, test-b]
+    env:
+      REGISTRY: https://grantstamp-${{ matrix.name }}.onrender.com
+      POLICY: policies/${{ matrix.name }}.policy
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false   # the token goes to the steps that push, and to nothing else
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install the tools, pinned by hash
+        run: pip install -q --require-hashes --only-binary :all: -r requirements.txt
+      - name: Wake the registry, and wait while it rests
+        # A free host sleeps when idle. A registry that rests to stay within its database's free plan opens for
+        # a few minutes after each tick, so this waits for the next opening.
+        run: |
+          curl -fsS --retry 6 --retry-delay 10 --retry-all-errors --max-time 120 -o /dev/null "$REGISTRY/healthz" || true
+          opens=$(curl -fsS --max-time 30 "$REGISTRY/v1/status" | jq -r '.resting.until // empty') || opens=""
+          case "$opens" in ''|*[!0-9]*) opens="" ;; esac
+          if [ -n "$opens" ] && [ "$opens" -gt "$(date +%s)" ]; then
+            echo "The registry rests until $(date -u -d "@$opens" +%H:%M) UTC. This run waits for it."
+            left=$(( opens - $(date +%s) + 10 ))
+            sleep $(( left > 1900 ? 1900 : left ))
+          fi
+      - name: Load the witness state (the last checkpoint cosigned)
+        run: |
+          git fetch -q origin "witness-state-${{ matrix.name }}"
+          git worktree add -q --detach .state FETCH_HEAD
+      # The order matters. The cosignature must not leave this job before the new state is saved, or a failed
+      # save would let the next run cosign a different history from the old state.
+      - name: Check and cosign (not handed in yet)
+        id: cosign
+        env:
+          GRANTSTAMP_WITNESS_KEY: ${{ secrets.GRANTSTAMP_WITNESS_KEY }}
+        run: |
+          log=$(awk '$1 == "log" {print $2}' "$POLICY")
+          rc=0
+          grantstamp witness cosign "$REGISTRY" --state .state/state.json --log "$log" --no-submit \
+            --save "$RUNNER_TEMP/cosigned.txt" || rc=$?
+          if [ "$rc" -eq 75 ]; then echo "::warning::The registry was resting. Nothing was cosigned."; echo "closed=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          exit "$rc"
+      - name: Save the state when the log grew
+        if: steps.cosign.outputs.closed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd .state
+          git config user.name "grantstamp-testnet"
+          git config user.email "testnet@users.noreply.github.com"
+          git add state.json
+          if ! git diff --cached --quiet; then
+            git commit -qm "witness: cosigned ${{ matrix.name }}"
+            git push -q "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" "HEAD:witness-state-${{ matrix.name }}"
+          fi
+      - name: Hand the cosignature to the registry
+        if: steps.cosign.outputs.closed != 'true'
+        run: |
+          rc=0
+          grantstamp witness submit "$REGISTRY" "$RUNNER_TEMP/cosigned.txt" || rc=$?
+          if [ "$rc" -eq 75 ]; then echo "::warning::The registry was resting. The cosignature was not handed in."; exit 0; fi
+          exit "$rc"
+      - name: Hand the registry new Bitcoin headers
+        if: ${{ !cancelled() && steps.cosign.outputs.closed != 'true' }}
+        run: |
+          rc=0
+          grantstamp bitcoin feed "$REGISTRY" || rc=$?
+          if [ "$rc" -ne 0 ]; then echo "::warning::No Bitcoin headers were handed in (exit $rc). The next run tries again."; fi
+          exit 0
+      - name: Anchor the log to Bitcoin, at most once an hour
+        id: anchor
+        if: ${{ !cancelled() && steps.cosign.outputs.closed != 'true' }}
+        run: |
+          branch="anchors-${{ matrix.name }}"
+          if git fetch -q origin "$branch" 2>/dev/null; then
+            git worktree add -q --detach .anchors FETCH_HEAD
+          else
+            git worktree add -q --detach .anchors HEAD
+            cd .anchors && git checkout -q --orphan "$branch" && git rm -rqf . && git clean -fdq
+            printf '%s\n' "# Bitcoin anchors of ${{ matrix.name }}, a test registry" "" \
+              "Each N.checkpoint is the log's checkpoint at N entries, cosigned by its witness." \
+              "N.checkpoint.ots timestamps it with OpenTimestamps. index.json lists them." > README.md
+            cd ..
+          fi
+          rc=0
+          grantstamp anchor "$REGISTRY" --dir .anchors --policy "$POLICY" --check-due || rc=$?
+          if [ "$rc" -eq 3 ]; then echo "no anchoring pass due"; exit 0; fi
+          if [ "$rc" -ne 0 ]; then echo "cannot tell whether a pass is due: see above"; exit "$rc"; fi
+          pip install -q --require-hashes --only-binary :all: -r anchor-requirements.txt
+          rc=0
+          grantstamp anchor "$REGISTRY" --dir .anchors --policy "$POLICY" || rc=$?
+          if [ "$rc" -eq 75 ]; then echo "::warning::The registry was resting. Nothing was anchored."; exit 0; fi
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          cd .anchors
+          git config user.name "grantstamp-testnet"
+          git config user.email "testnet@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -qm "anchor: ${{ matrix.name }}"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Push the new anchors
+        if: steps.anchor.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: git -C .anchors push -q "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" "HEAD:anchors-${{ matrix.name }}"
+
+  copy:
+    needs: witness
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read      # configure-pages reads where this site is published
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pip install -q --require-hashes --only-binary :all: -r requirements.txt
+      - id: pages
+        uses: actions/configure-pages@v6
+      - name: Copy and check each registry, and its anchors
+        # The registry first. Files that never change are taken from the copy already published. If a registry
+        # cannot be copied, its published copy is checked and kept, and the run says so.
+        run: |
+          mkdir -p site
+          cp pages/index.html site/index.html
+          for name in test-a test-b; do
+            registry="https://grantstamp-$name.onrender.com"
+            mine="${{ steps.pages.outputs.base_url }}/$name"
+            policy="policies/$name.policy"
+            if ! grantstamp mirror "$registry/log" "site/$name" --also "$mine" --policy "$policy" --registry-records "$registry"; then
+              echo "::warning::$name could not be copied. This run publishes its last good copy again."
+              grantstamp mirror "$mine" "site/$name" --policy "$policy" || echo "published what could be checked"
+            fi
+            if git fetch -q --depth 1 origin "anchors-$name" 2>/dev/null; then
+              git worktree add -q --detach ".anchors-$name" FETCH_HEAD
+              mkdir -p "site/$name/anchors"
+              find ".anchors-$name" -maxdepth 1 -type f -regextype posix-extended \
+                -regex '.*/(index\.json|[0-9]+\.checkpoint(\.ots)?)' -exec cp -t "site/$name/anchors" {} +
+            fi
+          done
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+  # Publishing is a job of its own. Run straight after the upload, in the same job, it can look for the
+  # uploaded copy before GitHub lists it, and fail.
+  publish:
+    needs: copy
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write     # deploy-pages publishes the copy the job above uploaded
+      id-token: write  # and proves to Pages which run it is
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
