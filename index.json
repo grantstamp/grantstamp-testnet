@@ -1,0 +1,14 @@
+{
+ "anchors": [
+  {
+   "bitcoin": null,
+   "file": "10.checkpoint",
+   "root": "8pJvvbIdWC75nsJl3C0o+nvZjW1b5Bqt+RzBZWVqvlA=",
+   "saved": 1796632730,
+   "size": 10,
+   "witnessed": 1796632724
+  }
+ ],
+ "checked": 1796632730,
+ "log": "grantstamp-test-a.onrender.com/log"
+}
