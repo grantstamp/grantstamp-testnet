@@ -41,7 +41,8 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install the tools, pinned by hash
-        run: pip install -q --require-hashes --only-binary :all: -r requirements.txt
+        run: |
+          pip install -q --require-hashes --only-binary :all: -r requirements.txt
       - name: Wake the registry, and wait while it rests
         # A free host sleeps when idle. A registry that rests to stay within its database's free plan opens for
         # a few minutes after each tick, so this waits for the next opening.
@@ -150,7 +151,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - run: pip install -q --require-hashes --only-binary :all: -r requirements.txt
+      - name: Install the tools, pinned by hash
+        run: |
+          pip install -q --require-hashes --only-binary :all: -r requirements.txt
       - id: pages
         uses: actions/configure-pages@v6
       - name: Copy and check each registry, and its anchors
