@@ -22,7 +22,22 @@ concurrency:
   group: tick
   cancel-in-progress: false
 jobs:
+  # Until the witness has its key, every run stops here, quietly.
+  ready:
+    runs-on: ubuntu-latest
+    outputs:
+      ok: ${{ steps.check.outputs.ok }}
+    steps:
+      - name: Is the witness set up?
+        id: check
+        env:
+          KEY: ${{ secrets.GRANTSTAMP_WITNESS_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then echo "ok=true" >> "$GITHUB_OUTPUT"; else echo "::notice::The witness has no key yet. See the setup at the top of tick.yml."; fi
+
   witness:
+    needs: ready
+    if: needs.ready.outputs.ok == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write   # the witness state and the anchors are kept on branches of this repository
@@ -138,8 +153,8 @@ jobs:
         run: git -C .anchors push -q "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" "HEAD:anchors-${{ matrix.name }}"
 
   copy:
-    needs: witness
-    if: ${{ !cancelled() }}
+    needs: [ready, witness]
+    if: ${{ !cancelled() && needs.ready.outputs.ok == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
