@@ -1,0 +1,51 @@
+# Checks, by hand, that a test registry is reached only through the grantstamp.io zone in front of it.
+#
+# Every answer that passes through the zone carries the header x-grantstamp-front. A request sent straight to
+# the host's own addresses with the registry's name should carry it too: then no one can go around the zone.
+# The second step spends this runner's allowance of anonymous requests at a set time, so that a request from
+# another address at that moment shows whether the registry tells callers apart behind the zone.
+name: probe
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: "The registry's name in the zone, such as test-a.grantstamp.io"
+        required: true
+        default: test-a.grantstamp.io
+      host:
+        description: "Its host's own name, such as grantstamp-test-a.onrender.com"
+        required: true
+        default: grantstamp-test-a.onrender.com
+      at:
+        description: "Unix time at which to spend the allowance (0: now)"
+        required: true
+        default: "0"
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    env:
+      NAME: ${{ inputs.name }}
+      HOST: ${{ inputs.host }}
+      AT: ${{ inputs.at }}
+    steps:
+      - name: Through the zone, and around it
+        run: |
+          case "$NAME$HOST" in *[!A-Za-z0-9.-]*) echo "a name with odd characters"; exit 1 ;; esac
+          show() { curl -s -o /dev/null -D - --max-time 60 "$@" | grep -iE '^HTTP/|^x-grantstamp-front|^server:' | tr -d '\r' | tr '\n' ' '; echo; }
+          echo "by its name:"; show "https://$NAME/healthz"
+          for ip in $(dig +short "$HOST" A | grep -E '^[0-9.]+$'); do
+            echo "straight to the host's address $ip, with the name:"; show --resolve "$NAME:443:$ip" "https://$NAME/healthz"
+          done
+          echo "by the host's own name:"; show "https://$HOST/healthz"
+      - name: Spend this runner's allowance at a set time
+        run: |
+          case "$AT" in ''|*[!0-9]*) echo "at is a Unix time"; exit 1 ;; esac
+          now=$(date +%s)
+          if [ "$AT" -gt "$now" ]; then sleep $(( AT - now )); fi
+          date -u +%H:%M:%S
+          for i in $(seq 1 40); do
+            curl -s -o /dev/null -D - --max-time 20 "https://$NAME/v1/range/abcde" | grep -iE '^HTTP/|^ratelimit-remaining' | tr -d '\r' | tr '\n' ' '; echo
+          done
+          date -u +%H:%M:%S
