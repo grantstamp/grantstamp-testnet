@@ -13,27 +13,45 @@
 #   Settings > Pages > Source: GitHub Actions
 name: tick
 on:
+  # The project's Cloudflare timer starts this workflow every 30 minutes. GitHub's own timer is the backup,
+  # because it skips runs, sometimes for hours. The ready job lets a run from the backup work only when the
+  # timer has not started one in the last 45 minutes.
+  workflow_dispatch:
   schedule:
     - cron: "*/30 * * * *"
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: tick
   cancel-in-progress: false
 jobs:
-  # Until the witness has its key, every run stops here, quietly.
+  # Is there work for this run? Until the witness has its key, every run stops here, quietly. A run from
+  # GitHub's timer stops here too while the Cloudflare timer is working. The job reads only the list of recent
+  # runs, so its token may read Actions and nothing else.
   ready:
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
     outputs:
       ok: ${{ steps.check.outputs.ok }}
     steps:
-      - name: Is the witness set up?
+      - name: Is the witness set up, and is this tick ours?
         id: check
         env:
           KEY: ${{ secrets.GRANTSTAMP_WITNESS_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          RUNS: repos/${{ github.repository }}/actions/workflows/tick.yml/runs?event=workflow_dispatch&per_page=1
         run: |
-          if [ -n "$KEY" ]; then echo "ok=true" >> "$GITHUB_OUTPUT"; else echo "::notice::The witness has no key yet. See the setup at the top of tick.yml."; fi
+          if [ -z "$KEY" ]; then echo "::notice::The witness has no key yet. See the setup at the top of tick.yml."; exit 0; fi
+          if [ "$EVENT" = schedule ]; then
+            last=$(gh api "$RUNS" --jq '.workflow_runs[0].created_at // ""') || last=""
+            if [ -n "$last" ] && started=$(date -d "$last" +%s) && [ $(( $(date +%s) - started )) -lt 2700 ]; then
+              echo "The timer started a run at $last. This tick is left to it."
+              exit 0
+            fi
+          fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
 
   witness:
     needs: ready
