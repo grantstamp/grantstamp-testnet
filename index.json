@@ -2191,8 +2191,16 @@
    "saved": 1797795066,
    "size": 292,
    "witnessed": 1797795062
+  },
+  {
+   "bitcoin": null,
+   "file": "293.checkpoint",
+   "root": "f19D5HEssWslCkgn4xgyTkBrBGamD4Px5OrLZ+wONNQ=",
+   "saved": 1797798667,
+   "size": 293,
+   "witnessed": 1797798663
   }
  ],
- "checked": 1797795066,
+ "checked": 1797798667,
  "log": "grantstamp-test-b.onrender.com/log"
 }
