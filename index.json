@@ -2361,7 +2361,7 @@
    "witnessed": 1797856274
   },
   {
-   "bitcoin": null,
+   "bitcoin": 981069,
    "file": "325.checkpoint",
    "root": "uS8RJtRgJYEsTBnI4C8zishskV1QpfoD/kJPzpXcnKU=",
    "saved": 1797859885,
@@ -2377,6 +2377,6 @@
    "witnessed": 1797863495
   }
  ],
- "checked": 1797863501,
+ "checked": 1797867090,
  "log": "grantstamp-test-a.onrender.com/log"
 }
